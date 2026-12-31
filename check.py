@@ -1,14 +1,35 @@
 #!/usr/bin/env python3
 """Checks the catalog: the fields of every map, unique ids, and that every WMS
 answers a GetMap request with an image (a small area at the center of its
-layer). Without arguments all maps, else the given ids. Exit code 1 on a problem."""
-import json, sys, urllib.request, urllib.parse, xml.etree.ElementTree as ET
+layer). Without arguments all maps, else the given ids.
+
+Exit code 1 on a problem: a missing field, a duplicate id, a missing layer or a
+GetMap answer that is not an image. A service that can't be reached (timeout,
+connection refused, HTTP 5xx) is only a warning: some servers block or slow
+down the runners of GitHub. On GitHub the results are also annotations."""
+import json, os, socket, sys, time, urllib.error, urllib.request, urllib.parse, xml.etree.ElementTree as ET
+
+GITHUB = os.environ.get("GITHUB_ACTIONS") == "true"
+
+
+def note(kind, text):
+    """Prints a result; on GitHub also as an annotation (error or warning)."""
+    print(text, flush=True)
+    if GITHUB and kind:
+        print(f"::{kind}::{text}", flush=True)
+
+
+def unreachable(e):
+    """True for an error of the network or the server (not of the catalog)."""
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code >= 500 or e.code in (403, 429)
+    return isinstance(e, (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError))
 
 FIELDS = ("id", "name", "region", "address", "attribution", "license", "licenseUrl", "zoom")
 UA = {"User-Agent": "webmaps-check"}
 
 def get(url):
-    with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=90) as r:
+    with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=60) as r:
         return r.headers.get("Content-Type", ""), r.read()
 
 def local(tag):
@@ -52,7 +73,7 @@ def main(ids):
     for m in cat["maps"]:
         missing = [f for f in FIELDS if f not in m or m[f] in ("", None)]
         if missing or m["id"] in seen:
-            print(f"FAIL {m.get('id')}: missing {missing}" if missing else f"FAIL {m['id']}: duplicate id")
+            note("error", f"FAIL {m.get('id')}: missing {missing}" if missing else f"FAIL {m['id']}: duplicate id")
             problems += 1
             continue
         seen.add(m["id"])
@@ -61,11 +82,20 @@ def main(ids):
         if "SERVICE=WMS" not in m["address"].upper():
             print(f"skip {m['id']}: not a WMS")
             continue
-        try:
-            print(f"ok   {m['id']}: {check_wms(m['address'])} bytes")
-        except Exception as e:
-            print(f"FAIL {m['id']}: {e}")
-            problems += 1
+        for attempt in range(2):
+            try:
+                note(None, f"ok   {m['id']}: {check_wms(m['address'])} bytes")
+                break
+            except Exception as e:
+                if attempt == 0 and unreachable(e):
+                    time.sleep(10)
+                    continue
+                if unreachable(e):
+                    note("warning", f"unreachable {m['id']}: {e}")
+                else:
+                    note("error", f"FAIL {m['id']}: {e}")
+                    problems += 1
+                break
     sys.exit(1 if problems else 0)
 
 if __name__ == "__main__":
